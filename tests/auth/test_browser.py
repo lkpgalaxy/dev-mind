@@ -39,15 +39,15 @@ async def test_forms_link_and_expose_validation_and_completion(client_for, submi
             assert password_field["autocomplete"] == autocomplete
 
             for password in ("s" * 14, "s" * 129):
-                email = '</script><img src=x onerror="alert(1)">'
+                email = "</script><b>invalid email</b>"
                 invalid = await submit(browser, path, email, password)
                 assert invalid.status_code == 422
                 props = bootstrap(invalid)["props"]
                 assert props["email"] == email
                 assert props["errors"]["email"] == "Enter a valid email address."
                 assert "15–128 characters" in props["errors"]["password"]
-                assert r"\u003c/script\u003e\u003cimg" in invalid.text
-                assert "<img" not in invalid.text
+                assert r"\u003c/script\u003e\u003cb\u003e" in invalid.text
+                assert "<b>invalid email</b>" not in invalid.text
                 assert "password" not in props
                 assert password not in invalid.text
 
