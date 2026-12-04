@@ -1,0 +1,1 @@
+"""Dev Mind browser authentication."""

@@ -9,7 +9,10 @@ from langchain_ollama import ChatOllama
 from ollama import ResponseError
 from pydantic import BaseModel, StringConstraints
 
+from auth.routes import router as auth_router
+
 app = FastAPI(title="Dev Mind")
+app.include_router(auth_router)
 chat_model = ChatOllama(
     base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
     model=os.getenv("OLLAMA_MODEL", "qwen3:4b"),

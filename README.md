@@ -12,16 +12,73 @@ docker compose up -d --wait postgres
 
 Compose enables pgvector on first initialization and stores the database in the `postgres_data` volume. If a local PostgreSQL instance is using port `5432`, set `POSTGRES_PORT=5433` in `.env` before starting Compose. [pgvector Docker images](https://github.com/pgvector/pgvector#docker)
 
-## Run locally
+## Run browser authentication locally
 
-With the Ollama server running, use `ollama pull qwen3:4b` to fetch the default chat model. Set `OLLAMA_MODEL` in `.env` to use a different local model. Set `OLLAMA_REASONING=false` if the model lacks thinking support. [LangChain Ollama integration](https://docs.langchain.com/oss/python/integrations/chat/ollama)
+With PostgreSQL running and `.env` configured, sync dependencies and generate a CSRF secret.
 
 ```bash
 uv sync --locked
-uv run --locked --env-file .env uvicorn main:app --reload
+uv run --locked python -c 'from secrets import token_urlsafe; print(token_urlsafe(32))'
 ```
 
-Open the [API docs](http://127.0.0.1:8000/docs) or call the endpoints directly.
+Set `AUTH_CSRF_SECRET` in `.env` to that value. Apply the migrations with the application’s `DATABASE_URL`, then start FastAPI. Apply migrations explicitly before starting a release. The runner applies pending versions transactionally and safely reruns against databases with existing pgvector data.
+
+```bash
+uv run --locked --env-file .env python -m auth.migrate
+uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --reload
+```
+
+Open the sign-up page at `http://127.0.0.1:8000/sign-up`. Register with an email and a password of 15–128 Unicode characters. Spaces and Unicode are preserved exactly in passwords. Email lookups ignore case and surrounding whitespace. Registering takes you to sign-in, and successful sign-in takes you to `/signed-in`. Browser authentication runs with PostgreSQL alone.
+
+### Settings
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `DATABASE_URL` | Required | PostgreSQL connection string used by auth, migrations, and the database health check. |
+| `AUTH_CSRF_SECRET` | Required | Random secret at least 32 bytes long. Use the same value across app workers and instances. Rotating this secret expires forms already open in browsers. |
+| `AUTH_COOKIE_SECURE` | `true` | Secure cookies, including the `__Host-` prefix, are always used for HTTPS. Set `false` only for local loopback HTTP at `127.0.0.1`, `localhost`, or `::1`. The local example uses `false`. |
+| `AUTH_CSRF_TTL_SECONDS` | `1800` | Lifetime of a browser- and form-bound CSRF token. Expired forms can be entered again. |
+| `AUTH_SESSION_TTL_SECONDS` | `86400` | Absolute lifetime of a session. Successful sign-in gives the browser a fresh token. Cookies are host-only, `HttpOnly`, and `SameSite=Lax`. |
+| `AUTH_SIGN_IN_EMAIL_LIMIT` | `5` | Maximum sign-in attempts per canonical email during the window. |
+| `AUTH_SIGN_IN_SOURCE_LIMIT` | `30` | Maximum sign-in attempts per client IP during the window. |
+| `AUTH_SIGN_IN_WINDOW_SECONDS` | `900` | Length of each fixed window, starting at the first admitted attempt. |
+
+Each valid sign-in submission counts toward both limits, including valid credentials and unknown addresses. If either limit is reached, sign-in returns HTTP 429 with a `Retry-After` header. The counters live in PostgreSQL and apply across browser clients and app instances.
+
+For a TLS-terminating proxy, serve the public site over HTTPS, keep `AUTH_COOKIE_SECURE=true`, and configure Uvicorn with `--proxy-headers --forwarded-allow-ips` set to the actual trusted proxy addresses or socket. Have the proxy supply the actual HTTP scheme and client IP. Auth uses the request scheme and client address resolved by Uvicorn.
+
+### Shared auth interfaces for password recovery
+
+- `auth.credentials.normalize_email` supplies the normalized registered address and case-folded lookup key. Use the stored account email when sending recovery mail. `validate_password`, `hash_password`, and `verify_password` preserve the same password policy and Argon2id behavior across flows.
+- `auth.forms.FormPage`, `FormField`, `render_form`, and `validate_csrf` supply the shared form layout and browser-bound CSRF checks. Use a distinct form purpose for each action and check the token before rate limiting or applying side effects. `auth.config.get_clock` provides a UTC clock that tests can replace.
+- `auth.limits.consume_limit` takes the database URL, an operation name, canonical email, source from `client_source`, a `LimitPolicy`, and the current time. It returns an admission decision with the retry interval. Use distinct operation names for sign-in and recovery.
+- Add new tables through the next numbered SQL migration in `postgres/migrations/`. The migration runner records applied versions in `auth_schema_migrations`.
+- `auth.database.find_account` reads an account snapshot. `lock_account` acquires its row lock in a caller-owned transaction. Sign-in verifies the password outside that lock, then locks the account and compares the current `credential_version` with the verified snapshot before inserting a session. Session reads require the version to match the account.
+- Recovery token issuance must lock and compare the same account version before inserting a token stamped with that version. Schedule mail after committing the token. Password reset must lock the account first, revalidate token status and version under that lock, increment the version with the hash update, consume and invalidate outstanding tokens, and delete existing sessions in the same transaction. Lock the account before touching dependent rows so overlapping issuance and reset serialize.
+
+### Run auth tests
+
+The suite uses real PostgreSQL transactions, disposable databases, and an injected clock. Supply an admin connection string for a dedicated PostgreSQL instance with pgvector available. The tests create unique databases from `template0` and drop those databases on teardown. For example, with Docker Compose and free host port 55432:
+
+```bash
+uv sync --locked
+(
+  set -e
+  auth_test_project="dev-mind-auth-test-$$"
+  export POSTGRES_USER=dev_mind_test POSTGRES_PASSWORD=local-test-only
+  export POSTGRES_DB=dev_mind_test POSTGRES_PORT=55432
+  trap 'docker compose -p "$auth_test_project" down --volumes' EXIT
+  docker compose -p "$auth_test_project" up -d --wait postgres
+  export TEST_POSTGRES_ADMIN_URL=postgresql://dev_mind_test:local-test-only@127.0.0.1:55432/postgres
+  uv run --locked pytest -q tests/auth
+)
+```
+
+### Chat and database health
+
+For chat, start Ollama and use `ollama pull qwen3:4b` to fetch the default chat model. Set `OLLAMA_MODEL` in `.env` to use a different local model. Set `OLLAMA_REASONING=false` if the model lacks thinking support. [LangChain Ollama integration](https://docs.langchain.com/oss/python/integrations/chat/ollama)
+
+Open the API docs at `http://127.0.0.1:8000/docs` or call the endpoints directly.
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health/db
