@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -5,10 +6,11 @@ from hashlib import sha256
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
-from starlette.exceptions import HTTPException
+from psycopg import Error as DatabaseError
+from starlette.background import BackgroundTask
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from .config import AuthSettings, get_clock, get_settings
+from .config import AuthSettings, get_clock, get_recovery_settings, get_settings, reset_link
 from .credentials import (
     DUMMY_PASSWORD_HASH,
     MAX_PASSWORD_LENGTH,
@@ -19,28 +21,45 @@ from .credentials import (
     validate_password,
     verify_password,
 )
-from .database import connect, create_account, find_account, insert_session, lock_account, session_email
+from .database import (
+    change_password,
+    connect,
+    create_account,
+    find_account,
+    insert_reset_token,
+    insert_session,
+    lock_account,
+    session_email,
+    valid_reset_account_id,
+)
 from .forms import (
     FormField,
     FormPage,
     browser_cookie_name,
-    form_text,
     is_random_token,
     new_token,
+    read_form_fields,
     render_form,
     set_browser_cookie,
     templates,
     validate_csrf,
 )
 from .limits import client_source, consume_limit
+from .mail import ResetEmailSender, deliver_reset_email, get_reset_email_sender
 
 router = APIRouter(tags=["authentication"], default_response_class=HTMLResponse)
+logger = logging.getLogger(__name__)
 
 Settings = Annotated[AuthSettings, Depends(get_settings)]
+RecoverySettings = Annotated[AuthSettings, Depends(get_recovery_settings)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
 _SESSION_COOKIE = "dev_mind_session"
 _NO_STORE = {"Cache-Control": "no-store"}
+RESET_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _INVALID_CREDENTIALS = "The email or password is incorrect."
+_UNREADABLE_FORM = "We couldn’t read the form. Enter your details and try again."
+_INVALID_CSRF = "The form expired or could not be verified. Enter your details and try again."
+_RECOVERY_CONFIRMATION = "If an account exists for that email address, we’ll send a password reset link."
 _EMAIL_FIELD = FormField("email", "Email address", "email", inputmode="email")
 _SIGN_UP = FormPage(
     purpose="sign-up",
@@ -65,6 +84,31 @@ _SIGN_IN = FormPage(
     fields=(_EMAIL_FIELD, FormField("password", "Password", "current-password", type="password")),
     link_url="/sign-up",
     link_label="Create an account",
+    additional_links=(("/forgot-password", "Forgot your password?"),),
+)
+_FORGOT_PASSWORD = FormPage(
+    purpose="forgot-password",
+    action="/forgot-password",
+    title="Forgot your password?",
+    submit="Send reset link",
+    fields=(_EMAIL_FIELD,),
+    link_url="/sign-in",
+    link_label="Back to sign in",
+)
+_RESET_PASSWORD = FormPage(
+    purpose="reset-password",
+    action="/reset-password",
+    title="Reset your password",
+    submit="Set new password",
+    fields=(
+        FormField(
+            "password", "New password", "new-password", type="password",
+            hint=f"Use {MIN_PASSWORD_LENGTH}–{MAX_PASSWORD_LENGTH} characters.",
+        ),
+    ),
+    link_url="/sign-in",
+    link_label="Back to sign in",
+    additional_links=(("/forgot-password", "Request a new password reset link"),),
 )
 
 
@@ -78,34 +122,27 @@ class Credentials:
 async def _credentials(
     request: Request, settings: AuthSettings, page: FormPage, clock: Callable[[], datetime]
 ) -> Credentials | Response:
-    try:
-        async with request.form(max_files=0, max_fields=8, max_part_size=4096) as form:
-            token = form_text(form, "csrf_token")
-            raw_email = form_text(form, "email")
-            raw_password = form_text(form, "password")
-    except HTTPException as exc:
-        if exc.status_code != 400:
-            raise
+    fields = await read_form_fields(request, "csrf_token", "email", "password")
+    if fields is None:
         return render_form(
             request, settings, page, clock(),
-            error="We couldn’t read the form. Enter your details and try again.",
-            status_code=400,
+            error=_UNREADABLE_FORM, status_code=400,
         )
     now = clock()
-    if not validate_csrf(request, settings, page.purpose, token, now):
+    if not validate_csrf(request, settings, page.purpose, fields["csrf_token"], now):
         return render_form(
             request, settings, page, now,
-            error="The form expired or could not be verified. Enter your details and try again.",
-            status_code=403,
+            error=_INVALID_CSRF, status_code=403,
         )
 
     errors = {}
+    raw_email = fields["email"]
     try:
         email = normalize_email(raw_email)
     except ValueError as exc:
         errors["email"] = str(exc)
     try:
-        password = validate_password(raw_password)
+        password = validate_password(fields["password"])
     except ValueError as exc:
         errors["password"] = str(exc)
     if errors:
@@ -147,7 +184,9 @@ async def sign_up(request: Request, settings: Settings, clock: Clock) -> Respons
 @router.get("/sign-in")
 async def sign_in_page(request: Request, settings: Settings, clock: Clock) -> Response:
     status = None
-    if request.query_params.get("registered") == "1":
+    if request.query_params.get("reset") == "1":
+        status = "Password updated. Sign in with your new password."
+    elif request.query_params.get("registered") == "1":
         status = "Account created. You can now sign in."
     return render_form(request, settings, _SIGN_IN, clock(), status=status)
 
@@ -214,3 +253,158 @@ async def signed_in_page(request: Request, settings: Settings, clock: Clock) -> 
     return templates.TemplateResponse(
         request, "signed_in.html", {"title": "Signed in", "email": email}, headers=_NO_STORE,
     )
+
+
+@router.get("/forgot-password")
+async def forgot_password_page(request: Request, settings: RecoverySettings, clock: Clock) -> Response:
+    return render_form(request, settings, _FORGOT_PASSWORD, clock())
+
+
+async def _issue_reset_message(
+    settings: AuthSettings, canonical_email: str, clock: Callable[[], datetime]
+) -> tuple[str, str] | None:
+    async with await connect(settings.database_url) as connection:
+        snapshot = await find_account(connection, canonical_email)
+        if snapshot is None:
+            return None
+
+        token = new_token()
+        try:
+            url = reset_link(settings.public_app_url, token)
+        except ValueError:
+            logger.warning("Password reset email is unavailable. Check PUBLIC_APP_URL.")
+            return None
+
+        account = await lock_account(connection, snapshot.id)
+        if account is None or account.credential_version != snapshot.credential_version:
+            return None
+        issued_at = clock()
+        await insert_reset_token(
+            connection, account, sha256(token.encode("ascii")).digest(), issued_at,
+            issued_at + timedelta(seconds=settings.reset_token_ttl_seconds),
+        )
+    return account.email, url
+
+
+@router.post("/forgot-password")
+async def forgot_password(
+    request: Request,
+    settings: RecoverySettings,
+    clock: Clock,
+    sender: Annotated[ResetEmailSender, Depends(get_reset_email_sender)],
+) -> Response:
+    fields = await read_form_fields(request, "csrf_token", "email")
+    if fields is None:
+        return render_form(
+            request, settings, _FORGOT_PASSWORD, clock(), error=_UNREADABLE_FORM, status_code=400,
+        )
+    now = clock()
+    if not validate_csrf(request, settings, _FORGOT_PASSWORD.purpose, fields["csrf_token"], now):
+        return render_form(
+            request, settings, _FORGOT_PASSWORD, now, error=_INVALID_CSRF, status_code=403,
+        )
+    try:
+        email = normalize_email(fields["email"])
+    except ValueError as exc:
+        return render_form(
+            request, settings, _FORGOT_PASSWORD, now,
+            values={"email": fields["email"]}, errors={"email": str(exc)}, status_code=422,
+        )
+
+    message = None
+    try:
+        limit = await consume_limit(
+            settings.database_url, "password-recovery", email.canonical, client_source(request),
+            settings.recovery_limit, now,
+        )
+        if limit.allowed:
+            message = await _issue_reset_message(settings, email.canonical, clock)
+    except DatabaseError:
+        logger.warning("Password reset request could not be recorded")
+
+    response = render_form(request, settings, _FORGOT_PASSWORD, clock(), status=_RECOVERY_CONFIRMATION)
+    if message is not None:
+        response.background = BackgroundTask(deliver_reset_email, sender, *message)
+    return response
+
+
+def _reset_unavailable(request: Request, status_code: int, message: str) -> Response:
+    return templates.TemplateResponse(
+        request, "reset_unavailable.html", {"title": "Reset your password", "message": message},
+        headers=RESET_HEADERS, status_code=status_code,
+    )
+
+
+def _reset_form(
+    request: Request, settings: AuthSettings, now: datetime, token: str, *,
+    status_code: int = 200, error: str | None = None, errors: dict[str, str] | None = None,
+) -> Response:
+    response = render_form(
+        request, settings, _RESET_PASSWORD, now, hidden_fields={"token": token},
+        status_code=status_code, error=error, errors=errors,
+    )
+    response.headers.update(RESET_HEADERS)
+    return response
+
+
+_RESET_LINK_UNUSABLE = "This password reset link is invalid or has expired."
+_RESET_RETRY = "We couldn’t reset your password. Try again in a moment."
+
+
+async def _reset_account_id(settings: AuthSettings, token: str, now: datetime) -> int | None:
+    async with await connect(settings.database_url) as connection:
+        return await valid_reset_account_id(connection, sha256(token.encode("ascii")).digest(), now)
+
+
+@router.get("/reset-password")
+async def reset_password_page(request: Request, settings: RecoverySettings, clock: Clock) -> Response:
+    tokens = request.query_params.getlist("token")
+    if len(tokens) != 1 or not is_random_token(tokens[0]):
+        return _reset_unavailable(request, 400, _RESET_LINK_UNUSABLE)
+    token = tokens[0]
+    try:
+        account_id = await _reset_account_id(settings, token, clock())
+    except DatabaseError:
+        logger.warning("Password reset link could not be checked")
+        return _reset_unavailable(request, 503, _RESET_RETRY)
+    if account_id is None:
+        return _reset_unavailable(request, 400, _RESET_LINK_UNUSABLE)
+    return _reset_form(request, settings, clock(), token)
+
+
+@router.post("/reset-password")
+async def reset_password(request: Request, settings: RecoverySettings, clock: Clock) -> Response:
+    fields = await read_form_fields(request, "csrf_token", "token", "password")
+    if fields is None:
+        return _reset_unavailable(request, 400, _UNREADABLE_FORM)
+    now = clock()
+    token = fields["token"]
+    token_well_formed = is_random_token(token)
+    if not validate_csrf(request, settings, _RESET_PASSWORD.purpose, fields["csrf_token"], now):
+        if token_well_formed:
+            return _reset_form(request, settings, now, token, status_code=403, error=_INVALID_CSRF)
+        return _reset_unavailable(request, 403, _INVALID_CSRF)
+    if not token_well_formed:
+        return _reset_unavailable(request, 400, _RESET_LINK_UNUSABLE)
+
+    try:
+        account_id = await _reset_account_id(settings, token, now)
+        if account_id is None:
+            return _reset_unavailable(request, 400, _RESET_LINK_UNUSABLE)
+        try:
+            password = validate_password(fields["password"])
+        except ValueError as exc:
+            return _reset_form(
+                request, settings, clock(), token, status_code=422, errors={"password": str(exc)},
+            )
+        password_hash = await hash_password(password)
+        digest = sha256(token.encode("ascii")).digest()
+        async with await connect(settings.database_url) as connection:
+            account = await lock_account(connection, account_id)
+            if account is None or await valid_reset_account_id(connection, digest, clock()) != account_id:
+                return _reset_unavailable(request, 400, _RESET_LINK_UNUSABLE)
+            await change_password(connection, account_id, password_hash)
+    except DatabaseError:
+        logger.warning("Password reset transaction failed")
+        return _reset_form(request, settings, clock(), token, status_code=503, error=_RESET_RETRY)
+    return RedirectResponse("/sign-in?reset=1", status_code=303, headers=RESET_HEADERS)

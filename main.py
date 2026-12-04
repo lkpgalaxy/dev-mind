@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Annotated
 
@@ -8,10 +9,48 @@ from langchain.messages import HumanMessage
 from langchain_ollama import ChatOllama
 from ollama import ResponseError
 from pydantic import BaseModel, StringConstraints
+from starlette.datastructures import MutableHeaders
+from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from auth.routes import RESET_HEADERS
 from auth.routes import router as auth_router
 
+logger = logging.getLogger(__name__)
+
+
+class ResetResponseProtection:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"].rstrip("/") != "/reset-password":
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+
+        async def protected_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).update(RESET_HEADERS)
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, protected_send)
+        except Exception:
+            logger.error("Password reset request failed")
+            if started:
+                raise RuntimeError("Password reset response failed") from None
+            response = PlainTextResponse(
+                "Password reset is temporarily unavailable", status_code=500, headers=RESET_HEADERS,
+            )
+            await response(scope, receive, send)
+
+
 app = FastAPI(title="Dev Mind")
+app.add_middleware(ResetResponseProtection)
 app.include_router(auth_router)
 chat_model = ChatOllama(
     base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from starlette.datastructures import FormData
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.templating import Jinja2Templates
@@ -38,6 +39,7 @@ class FormPage:
     fields: tuple[FormField, ...]
     link_url: str
     link_label: str
+    additional_links: tuple[tuple[str, str], ...] = ()
 
 
 def new_token() -> str:
@@ -114,6 +116,16 @@ def form_text(form: FormData, name: str) -> str:
     return values[0] if len(values) == 1 and isinstance(values[0], str) else ""
 
 
+async def read_form_fields(request: Request, *names: str) -> dict[str, str] | None:
+    try:
+        async with request.form(max_files=0, max_fields=8, max_part_size=4096) as form:
+            return {name: form_text(form, name) for name in names}
+    except HTTPException as exc:
+        if exc.status_code != 400:
+            raise
+        return None
+
+
 def render_form(
     request: Request,
     settings: AuthSettings,
@@ -125,6 +137,7 @@ def render_form(
     error: str | None = None,
     status: str | None = None,
     status_code: int = 200,
+    hidden_fields: dict[str, str] | None = None,
 ) -> Response:
     csrf_token, nonce = issue_csrf_token(request, settings, page.purpose, now)
     response = templates.TemplateResponse(
@@ -138,6 +151,7 @@ def render_form(
             "error": error,
             "status": status,
             "csrf_token": csrf_token,
+            "hidden_fields": hidden_fields or {},
         },
         status_code=status_code,
         headers={"Cache-Control": "no-store"},
