@@ -25,10 +25,10 @@ Set `AUTH_CSRF_SECRET` in `.env` to that value. Apply the migrations with the ap
 
 ```bash
 uv run --locked --env-file .env python -m auth.migrate
-uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --reload
+uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --reload --no-access-log
 ```
 
-Open the sign-up page at `http://127.0.0.1:8000/sign-up`. Register with an email and a password of 15–128 Unicode characters. Spaces and Unicode are preserved exactly in passwords. Email lookups ignore case and surrounding whitespace. Registering takes you to sign-in, and successful sign-in takes you to `/signed-in`. Browser authentication runs with PostgreSQL alone.
+Open the sign-up page at `http://127.0.0.1:8000/sign-up`. Register with an email and a password of 15–128 Unicode characters. Spaces and Unicode are preserved exactly in passwords. Email lookups ignore case and surrounding whitespace. Registering takes you to sign-in, and successful sign-in takes you to `/signed-in`. Signup and sign-in require PostgreSQL. To receive recovery email locally, start Mailpit as described below.
 
 ### Settings
 
@@ -42,10 +42,19 @@ Open the sign-up page at `http://127.0.0.1:8000/sign-up`. Register with an email
 | `AUTH_SIGN_IN_EMAIL_LIMIT` | `5` | Maximum sign-in attempts per canonical email during the window. |
 | `AUTH_SIGN_IN_SOURCE_LIMIT` | `30` | Maximum sign-in attempts per client IP during the window. |
 | `AUTH_SIGN_IN_WINDOW_SECONDS` | `900` | Length of each fixed window, starting at the first admitted attempt. |
+| `AUTH_RECOVERY_EMAIL_LIMIT` | `3` | Maximum recovery requests per canonical email during the recovery window. |
+| `AUTH_RECOVERY_SOURCE_LIMIT` | `10` | Maximum recovery requests per client IP during the recovery window. |
+| `AUTH_RECOVERY_WINDOW_SECONDS` | `900` | Length of each recovery window, starting at the first admitted request. |
+| `AUTH_RESET_TOKEN_TTL_SECONDS` | `1800` | Lifetime of a reset link in seconds. The link expires after 30 minutes by default. |
+| `PUBLIC_APP_URL` | Required to send links | Public origin used in recovery mail, such as `https://dev-mind.example`. Local loopback HTTP is supported. |
 
 Each valid sign-in submission counts toward both limits, including valid credentials and unknown addresses. If either limit is reached, sign-in returns HTTP 429 with a `Retry-After` header. The counters live in PostgreSQL and apply across browser clients and app instances.
 
+Recovery uses separate PostgreSQL counters for well-formed requests, including unknown addresses. The recovery form displays the same confirmation when a limit is reached or email delivery fails. After a successful password reset, all prior sessions and password reset links for the account stop working.
+
 For a TLS-terminating proxy, serve the public site over HTTPS, keep `AUTH_COOKIE_SECURE=true`, and configure Uvicorn with `--proxy-headers --forwarded-allow-ips` set to the actual trusted proxy addresses or socket. Have the proxy supply the actual HTTP scheme and client IP. Auth uses the request scheme and client address resolved by Uvicorn.
+
+Keep `--no-access-log` in the Uvicorn command because the default server access log includes the query string of reset links. Configure any reverse proxy or managed access logger to record paths without query strings. Keep request bodies, cookies, SMTP credentials, and message content out of logs and tracing. Delivery failures are logged as a generic message.
 
 ### Shared auth interfaces for password recovery
 
@@ -70,7 +79,7 @@ uv sync --locked
   trap 'docker compose -p "$auth_test_project" down --volumes' EXIT
   docker compose -p "$auth_test_project" up -d --wait postgres
   export TEST_POSTGRES_ADMIN_URL=postgresql://dev_mind_test:local-test-only@127.0.0.1:55432/postgres
-  uv run --locked pytest -q tests/auth
+  uv run --locked pytest -q tests/auth tests/test_mail.py
 )
 ```
 
@@ -86,6 +95,32 @@ curl -fsS http://127.0.0.1:8000/chat \
   -H 'Content-Type: application/json' \
   -d '{"message":"What is pgvector in one sentence?"}'
 ```
+
+### Local SMTP with Mailpit
+
+Start PostgreSQL and the local mail capture service from the repository root.
+
+```bash
+docker compose config --quiet
+docker compose up -d postgres mailpit
+docker compose up -d --wait postgres
+docker compose ps postgres mailpit
+docker compose port mailpit 1025
+docker compose port mailpit 8025
+```
+
+The published ports should be `127.0.0.1:1025` for SMTP from the app running on the host and `127.0.0.1:8025` for the [Mailpit inbox](http://127.0.0.1:8025). The local settings in `.env.example` use `SMTP_HOST=127.0.0.1`, `SMTP_PORT=1025`, `SMTP_FROM=dev-mind@example.test`, and `SMTP_SECURITY=plain`, with SMTP authentication unset. [Mailpit Docker documentation](https://mailpit.axllent.org/docs/install/docker/)
+
+Plain SMTP requires a numeric loopback address such as `127.0.0.1` or `::1`.
+
+For a deployment, set `PUBLIC_APP_URL` to the canonical public HTTPS URL. Set `SMTP_HOST`, `SMTP_PORT`, and `SMTP_FROM` to your provider's host, port, and verified sender. Choose `SMTP_SECURITY=starttls` for an SMTP connection upgraded to TLS or `SMTP_SECURITY=tls` for TLS from the start. If the provider requires authentication, set both `SMTP_USERNAME` and `SMTP_PASSWORD` as deployment secrets. `SMTP_TIMEOUT_SECONDS` controls the SMTP socket timeout and defaults to five seconds.
+
+To verify password recovery locally, set `PUBLIC_APP_URL=http://127.0.0.1:8000` in `.env`, apply the auth migrations, and launch the app using the browser-auth instructions above.
+
+1. Register a fresh test address and sign in. Leave the `/signed-in` page open, then open sign-in in a private window and follow **Forgot your password?**
+2. Request a reset for an unknown address and for the registered address using the private window. The confirmation should match. In the [Mailpit inbox](http://127.0.0.1:8025), confirm that only the registered address received mail.
+3. Request a second link for the registered address. The sample quotas allow two links for the same account and all three requests from the same source within a window. Open the first link from Mailpit, enter an invalid new password, then correct it and submit to complete the reset.
+4. Reload the original protected tab and confirm that it returns to sign-in. Reopen the used link and the second link. Both should offer a fresh recovery request. Check that the old password fails and the new one signs in.
 
 ### PostgreSQL on this machine
 

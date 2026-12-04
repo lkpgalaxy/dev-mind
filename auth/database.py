@@ -92,3 +92,56 @@ async def session_email(
     )
     row = await cursor.fetchone()
     return row[0] if row else None
+
+
+async def insert_reset_token(
+    connection: AsyncConnection,
+    account: Account,
+    token_digest: bytes,
+    created_at: datetime,
+    expires_at: datetime,
+) -> None:
+    """Insert for the current account snapshot after the caller locks the account."""
+    await connection.execute(
+        """
+        INSERT INTO auth_password_reset_tokens
+            (token_digest, account_id, credential_version, created_at, expires_at)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (token_digest, account.id, account.credential_version, created_at, expires_at),
+    )
+
+
+async def valid_reset_account_id(
+    connection: AsyncConnection, token_digest: bytes, now: datetime
+) -> int | None:
+    cursor = await connection.execute(
+        """
+        SELECT tokens.account_id
+        FROM auth_password_reset_tokens AS tokens
+        JOIN auth_accounts AS accounts ON accounts.id = tokens.account_id
+        WHERE tokens.token_digest = %s AND tokens.expires_at > %s
+          AND tokens.credential_version = accounts.credential_version
+        """,
+        (token_digest, now),
+    )
+    row = await cursor.fetchone()
+    return row[0] if row else None
+
+
+async def change_password(
+    connection: AsyncConnection, account_id: int, password_hash: str
+) -> None:
+    """Change credentials and revoke sessions and links within the caller's account lock."""
+    await connection.execute(
+        """
+        UPDATE auth_accounts
+        SET password_hash = %s, credential_version = credential_version + 1
+        WHERE id = %s
+        """,
+        (password_hash, account_id),
+    )
+    await connection.execute("DELETE FROM auth_sessions WHERE account_id = %s", (account_id,))
+    await connection.execute(
+        "DELETE FROM auth_password_reset_tokens WHERE account_id = %s", (account_id,)
+    )
