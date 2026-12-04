@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} | Dev Mind</title>
+  {% for url in build.stylesheets %}<link rel="stylesheet" href="{{ url }}">{% endfor %}
+  {% for url in build.imports %}<link rel="modulepreload" href="{{ url }}">{% endfor %}
+</head>
+<body>
+  <div id="root"></div>
+  <noscript>Enable JavaScript to use Dev Mind.</noscript>
+  <script id="dev-mind-bootstrap" type="application/json">{{ bootstrap | tojson }}</script>
+  <script type="module" src="{{ build.entry }}"></script>
+</body>
+</html>

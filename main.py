@@ -15,6 +15,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from auth.routes import RESET_HEADERS
 from auth.routes import router as auth_router
+from auth.ui import frontend_assets
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ class ResetResponseProtection:
 app = FastAPI(title="Dev Mind")
 app.add_middleware(ResetResponseProtection)
 app.include_router(auth_router)
+app.mount("/ui/assets", frontend_assets(), name="frontend-assets")
 chat_model = ChatOllama(
     base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
     model=os.getenv("OLLAMA_MODEL", "qwen3:4b"),

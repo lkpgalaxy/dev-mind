@@ -94,6 +94,10 @@ async def session_email(
     return row[0] if row else None
 
 
+async def revoke_session(connection: AsyncConnection, token_digest: bytes) -> None:
+    await connection.execute("DELETE FROM auth_sessions WHERE token_digest = %s", (token_digest,))
+
+
 async def insert_reset_token(
     connection: AsyncConnection,
     account: Account,

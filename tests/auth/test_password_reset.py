@@ -69,12 +69,13 @@ def assert_safe_headers(response):
 
 @pytest.mark.parametrize("invalid_csrf", [{}, {"csrf_token": "invalid"}])
 async def test_reset_forms_and_csrf(
-    invalid_csrf, client_for, form_token, submit, sent_mail, query
+    invalid_csrf, client_for, form_token, submit, sent_mail, query, bootstrap,
 ):
     async with client_for() as client:
         sign_in = await client.get("/sign-in")
-        assert 'href="/forgot-password"' in sign_in.text
-        assert 'href="/sign-up"' in sign_in.text
+        form = bootstrap(sign_in)["props"]["form"]
+        assert ["/forgot-password", "Forgot your password?"] in form["additional_links"]
+        assert form["link_url"] == "/sign-up"
         forgot = await client.get("/forgot-password")
         assert 'for="email"' in forgot.text and 'href="/sign-in"' in forgot.text
         malformed = await recover(client, form_token, "not-an-email")
@@ -215,7 +216,9 @@ async def test_canonical_link_digest_and_delivery_after_response(
         assert_safe_headers(await registration.get(path))
 
 
-async def test_reset_validity_expiry_and_revocation(client_for, form_token, submit, sent_mail, query, clock):
+async def test_reset_validity_expiry_and_revocation(
+    client_for, form_token, submit, sent_mail, query, clock, bootstrap,
+):
     async with client_for() as existing, client_for("192.0.2.2") as recovery:
         assert (await submit(existing, "/sign-up", EMAIL, OLD_PASSWORD)).status_code == 303
         assert (await submit(existing, "/sign-in", EMAIL, OLD_PASSWORD)).status_code == 303
@@ -247,11 +250,17 @@ async def test_reset_validity_expiry_and_revocation(client_for, form_token, subm
         assert success.status_code == 303 and success.headers["location"] == "/sign-in?reset=1"
         assert_safe_headers(success)
         sign_in = await recovery.get(success.headers["location"])
-        assert sign_in.status_code == 200 and "password" in sign_in.text.lower()
+        assert sign_in.status_code == 200
+        assert bootstrap(sign_in)["props"]["status"] == "Password updated. Sign in with your new password."
+        assert link_fields(valid)[1] not in sign_in.text
 
         assert await query("SELECT credential_version FROM auth_accounts") == [(2,)]
         assert await query("SELECT * FROM auth_sessions") == []
-        assert (await existing.get("/signed-in")).headers["location"] == "/sign-in"
+        for path in ("/dashboard", "/signed-in"):
+            revoked = await existing.get(path)
+            assert revoked.status_code == 303
+            assert revoked.headers["location"] == "/sign-in"
+            assert not revoked.content
         assert (await submit(existing, "/sign-in", EMAIL, OLD_PASSWORD)).status_code == 401
         assert (await submit(recovery, "/sign-in", EMAIL, NEW_PASSWORD)).status_code == 303
         for revoked_path, token in [

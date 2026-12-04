@@ -14,7 +14,16 @@ Compose enables pgvector on first initialization and stores the database in the 
 
 ## Run browser authentication locally
 
-With PostgreSQL running and `.env` configured, sync dependencies and generate a CSRF secret.
+Use Node.js 24 LTS and npm to install the locked frontend dependencies and build the React pages before starting FastAPI.
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+Rebuild after editing UI code and before packaging releases. Include `frontend/dist/`, including `.vite/manifest.json`, alongside the Python app. FastAPI reads that manifest and serves the generated JavaScript and CSS from the same origin as the pages.
+
+With PostgreSQL running and `.env` configured, sync the Python dependencies and generate a CSRF secret.
 
 ```bash
 uv sync --locked
@@ -28,7 +37,7 @@ uv run --locked --env-file .env python -m auth.migrate
 uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --reload --no-access-log
 ```
 
-Open the sign-up page at `http://127.0.0.1:8000/sign-up`. Register with an email and a password of 15–128 Unicode characters. Spaces and Unicode are preserved exactly in passwords. Email lookups ignore case and surrounding whitespace. Registering takes you to sign-in, and successful sign-in takes you to `/signed-in`. Signup and sign-in require PostgreSQL. To receive recovery email locally, start Mailpit as described below.
+Open the welcome page at `http://127.0.0.1:8000/` and follow **Create account**. Register with an email and a password of 15–128 Unicode characters. Spaces and Unicode are preserved exactly in passwords. Email lookups ignore case and surrounding whitespace. Registering takes you to sign-in, and successful sign-in takes you to `/dashboard`. The existing `/signed-in` URL displays the same dashboard. **Sign out** on the dashboard ends the current browser session and returns to the welcome page. Sign-up and sign-in require PostgreSQL. To receive recovery email locally, start Mailpit as described below.
 
 ### Settings
 
@@ -67,9 +76,11 @@ Keep `--no-access-log` in the Uvicorn command because the default server access 
 
 ### Run auth tests
 
-The suite uses real PostgreSQL transactions, disposable databases, and an injected clock. Supply an admin connection string for a dedicated PostgreSQL instance with pgvector available. The tests create unique databases from `template0` and drop those databases on teardown. For example, with Docker Compose and free host port 55432:
+The suite uses the built frontend, real PostgreSQL transactions, disposable databases, and an injected clock. Supply an admin connection string for a dedicated PostgreSQL instance with pgvector available. The tests create unique databases from `template0` and drop those databases on teardown. For example, with Docker Compose and free host port 55432:
 
 ```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
 uv sync --locked
 (
   set -e
@@ -117,7 +128,7 @@ For a deployment, set `PUBLIC_APP_URL` to the canonical public HTTPS URL. Set `S
 
 To verify password recovery locally, set `PUBLIC_APP_URL=http://127.0.0.1:8000` in `.env`, apply the auth migrations, and launch the app using the browser-auth instructions above.
 
-1. Register a fresh test address and sign in. Leave the `/signed-in` page open, then open sign-in in a private window and follow **Forgot your password?**
+1. Register a fresh test address and sign in. Leave the `/dashboard` page open, then open sign-in in a private window and follow **Forgot your password?**
 2. Request a reset for an unknown address and for the registered address using the private window. The confirmation should match. In the [Mailpit inbox](http://127.0.0.1:8025), confirm that only the registered address received mail.
 3. Request a second link for the registered address. The sample quotas allow two links for the same account and all three requests from the same source within a window. Open the first link from Mailpit, enter an invalid new password, then correct it and submit to complete the reset.
 4. Reload the original protected tab and confirm that it returns to sign-in. Reopen the used link and the second link. Both should offer a fresh recovery request. Check that the old password fails and the new one signs in.

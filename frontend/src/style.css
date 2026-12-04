@@ -1,0 +1,136 @@
+@import "tailwindcss";
+
+@theme {
+  --color-background: #fff;
+  --color-foreground: #182433;
+  --color-card: #f5f8fc;
+  --color-card-foreground: #182433;
+  --color-primary: #153f73;
+  --color-primary-foreground: #fff;
+  --color-muted-foreground: #46566c;
+  --color-accent: #edf4fc;
+  --color-input: #596678;
+  --color-destructive: #8c2020;
+  --color-ring: #1262a3;
+}
+
+@layer base {
+  body {
+    background: var(--color-background);
+    color: var(--color-foreground);
+    font: 1rem / 1.5 system-ui, sans-serif;
+  }
+
+  h1 {
+    font-size: 2rem;
+    font-weight: 700;
+    margin-bottom: .67em;
+  }
+
+  a {
+    color: #114c8d;
+    text-decoration: underline;
+    text-underline-offset: .12em;
+  }
+
+  [data-slot="button"] {
+    cursor: pointer;
+    text-decoration: none;
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--color-ring);
+    outline-offset: 3px;
+  }
+}
+
+.auth-page, .dashboard-page {
+  box-sizing: content-box;
+  max-width: 32rem;
+  margin: 3rem auto;
+  padding-inline: 1rem;
+}
+
+.auth-page form, .auth-links, .dashboard-page {
+  display: grid;
+  gap: 1rem;
+}
+
+.auth-links, .auth-notice {
+  margin-block: 1rem;
+}
+
+.auth-links a {
+  justify-self: start;
+}
+
+.auth-notice:focus {
+  outline: 3px solid var(--color-ring);
+  outline-offset: 3px;
+}
+
+.auth-submit {
+  justify-self: start;
+}
+
+.sign-in h1 {
+  text-align: center;
+}
+
+.sign-in .auth-submit {
+  justify-self: end;
+  box-shadow: 0 4px #0c2b50;
+  transition: transform .14s ease-out, box-shadow .14s ease-out;
+}
+
+.sign-in .auth-submit:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px #0c2b50;
+}
+
+.sign-in #email:focus {
+  outline: 3px solid var(--color-ring);
+  outline-offset: 3px;
+  animation: email-focus .25s ease-out;
+}
+
+@keyframes email-focus {
+  from { outline-offset: 0; }
+  to { outline-offset: 3px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sign-in #email:focus { animation: none; }
+  .sign-in .auth-submit { transition: none; }
+}
+
+.welcome-page {
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: clamp(1rem, 5vw, 4rem);
+  background: radial-gradient(ellipse at 90% 15%, #e0ecfb, transparent 65%), #f5f8fc;
+}
+
+.welcome-content {
+  width: min(100%, 52rem);
+  border-top: 4px solid var(--color-primary);
+  background: var(--color-background);
+  padding: clamp(1.5rem, 7vw, 5rem);
+  box-shadow: 0 18px 60px -40px #153f7380;
+}
+
+.welcome-content h1 {
+  color: var(--color-primary);
+  font-size: clamp(2.75rem, 8vw, 5.75rem);
+  line-height: 1;
+  letter-spacing: -.05em;
+  margin-bottom: 1.25rem;
+}
+
+.welcome-content p {
+  max-width: 36ch;
+  margin-bottom: 1.75rem;
+  color: var(--color-muted-foreground);
+  font-size: 1.125rem;
+}
