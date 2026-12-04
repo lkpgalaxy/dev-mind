@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+  {% if status %}<p role="status">{{ status }}</p>{% endif %}
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  {% if errors %}
+    <div class="error" role="alert">
+      <p>Review the highlighted fields.</p>
+      <ul>
+        {% for field in page.fields if field.name in errors %}
+          <li><a href="#{{ field.name }}">{{ field.label }}:</a> {{ errors[field.name] }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% endif %}
+  <form method="post" action="{{ page.action }}" novalidate>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% for field in page.fields %}
+      <div class="field">
+        <label for="{{ field.name }}">{{ field.label }}</label>
+        <input id="{{ field.name }}" name="{{ field.name }}" type="{{ field.type }}"
+               autocomplete="{{ field.autocomplete }}" required
+               {% if field.inputmode %}inputmode="{{ field.inputmode }}"{% endif %}
+               {% if field.name in errors %}aria-invalid="true"{% endif %}
+               {% if field.hint or field.name in errors %}
+                 aria-describedby="{% if field.hint %}{{ field.name }}-hint{% endif %}{% if field.hint and field.name in errors %} {% endif %}{% if field.name in errors %}{{ field.name }}-error{% endif %}"
+               {% endif %}
+               {% if field.type != 'password' %}value="{{ values.get(field.name, '') }}"{% endif %}>
+        {% if field.hint %}<p id="{{ field.name }}-hint">{{ field.hint }}</p>{% endif %}
+        {% if field.name in errors %}<p id="{{ field.name }}-error" class="error">{{ errors[field.name] }}</p>{% endif %}
+      </div>
+    {% endfor %}
+    <button type="submit">{{ page.submit }}</button>
+  </form>
+  <p><a href="{{ page.link_url }}">{{ page.link_label }}</a></p>
+{% endblock %}

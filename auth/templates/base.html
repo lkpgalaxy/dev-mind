@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} | Dev Mind</title>
+  <style>
+    body { margin: 0; font: 1rem/1.5 system-ui, sans-serif; color: #182433; background: #fff; }
+    main { max-width: 32rem; margin: 3rem auto; padding: 0 1rem; }
+    form { display: grid; gap: 1rem; }
+    label { display: block; font-weight: 600; }
+    input, button { font: inherit; padding: .5rem .75rem; border: 1px solid #596678; border-radius: .25rem; }
+    input:not([type=hidden]) { box-sizing: border-box; width: 100%; }
+    button { justify-self: start; background: #153f73; color: #fff; cursor: pointer; }
+    a { color: #114c8d; }
+    :focus-visible { outline: 3px solid #1262a3; outline-offset: 3px; }
+    .error { color: #8c2020; }
+    .field p { margin: .25rem 0 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{ title }}</h1>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
