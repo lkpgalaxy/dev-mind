@@ -1,0 +1,15 @@
+[project]
+name = "dev-mind"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "langchain>=1.5.2",
+    "langchain-ollama>=1.2.0",
+    "langsmith>=0.16.7",
+    "ollama>=0.6.5",
+    "psycopg[binary]>=3.3.9",
+    "pydantic>=2.14.4",
+    "uvicorn>=0.55.0",
+]
