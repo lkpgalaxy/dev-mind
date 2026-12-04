@@ -20,6 +20,8 @@ async def test_existing_chat_contract_without_auth_settings_or_ollama(monkeypatc
         assert response.status_code == 200
         assert response.json() == {"answer": "Echo: hello"}
         assert (await client.post("/chat", json={"message": "   "})).status_code == 422
+        docs = await client.get("/docs")
+        assert docs.status_code == 200 and "Swagger UI" in docs.text
 
         async def unavailable(_):
             raise ConnectionError("test upstream failure")

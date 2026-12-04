@@ -8,7 +8,7 @@ from auth.limits import consume_limit
 
 
 async def test_email_limit_spans_clients_and_resets_without_charging_blocked_source(
-    client_for, submit, settings, clock, query
+    client_for, submit, settings, clock, query, bootstrap,
 ):
     limited = replace(settings, sign_in_limit=LimitPolicy(2, 20, 60))
     async with (
@@ -25,7 +25,10 @@ async def test_email_limit_spans_clients_and_resets_without_charging_blocked_sou
         blocked = await submit(third, "/sign-in", "person@example.com")
         assert blocked.status_code == 429
         assert blocked.headers["Retry-After"] == "60"
-        assert "Too many sign-in attempts." in blocked.text
+        props = bootstrap(blocked)["props"]
+        assert "Too many sign-in attempts." in props["error"]
+        assert props["email"] == "person@example.com"
+        assert props["csrf_token"]
         assert await query("SELECT count(*) FROM auth_sessions") == [(0,)]
         assert await query(
             "SELECT dimension, identifier, window_ends_at, attempts FROM auth_rate_limits ORDER BY 1, 2"

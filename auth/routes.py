@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Error as DatabaseError
 from starlette.background import BackgroundTask
 from starlette.responses import HTMLResponse, RedirectResponse, Response
@@ -29,6 +29,7 @@ from .database import (
     insert_reset_token,
     insert_session,
     lock_account,
+    revoke_session,
     session_email,
     valid_reset_account_id,
 )
@@ -36,16 +37,20 @@ from .forms import (
     FormField,
     FormPage,
     browser_cookie_name,
+    expire_browser_cookie,
     is_random_token,
+    issue_csrf_token,
     new_token,
     read_form_fields,
     render_form,
     set_browser_cookie,
+    set_csrf_cookie,
     templates,
     validate_csrf,
 )
 from .limits import client_source, consume_limit
 from .mail import ResetEmailSender, deliver_reset_email, get_reset_email_sender
+from .ui import NO_STORE, render_auth_form, render_ui
 
 router = APIRouter(tags=["authentication"], default_response_class=HTMLResponse)
 logger = logging.getLogger(__name__)
@@ -54,7 +59,7 @@ Settings = Annotated[AuthSettings, Depends(get_settings)]
 RecoverySettings = Annotated[AuthSettings, Depends(get_recovery_settings)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
 _SESSION_COOKIE = "dev_mind_session"
-_NO_STORE = {"Cache-Control": "no-store"}
+_SIGN_OUT_PURPOSE = "sign-out"
 RESET_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _INVALID_CREDENTIALS = "The email or password is incorrect."
 _UNREADABLE_FORM = "We couldn’t read the form. Enter your details and try again."
@@ -124,13 +129,13 @@ async def _credentials(
 ) -> Credentials | Response:
     fields = await read_form_fields(request, "csrf_token", "email", "password")
     if fields is None:
-        return render_form(
+        return render_auth_form(
             request, settings, page, clock(),
             error=_UNREADABLE_FORM, status_code=400,
         )
     now = clock()
     if not validate_csrf(request, settings, page.purpose, fields["csrf_token"], now):
-        return render_form(
+        return render_auth_form(
             request, settings, page, now,
             error=_INVALID_CSRF, status_code=403,
         )
@@ -146,20 +151,61 @@ async def _credentials(
     except ValueError as exc:
         errors["password"] = str(exc)
     if errors:
-        return render_form(
+        return render_auth_form(
             request, settings, page, now,
-            values={"email": raw_email}, errors=errors, status_code=422,
+            email=raw_email, errors=errors, status_code=422,
         )
     return Credentials(email, raw_email, password)
 
 
 def _redirect(location: str) -> RedirectResponse:
-    return RedirectResponse(location, status_code=303, headers=_NO_STORE)
+    return RedirectResponse(location, status_code=303, headers=NO_STORE)
+
+
+def _session_digest(request: Request, settings: AuthSettings) -> bytes | None:
+    token = request.cookies.get(browser_cookie_name(request, settings, _SESSION_COOKIE), "")
+    if is_random_token(token):
+        return sha256(token.encode("ascii")).digest()
+    return None
+
+
+async def _session_account_email(
+    request: Request, settings: AuthSettings, clock: Callable[[], datetime],
+) -> str | None:
+    digest = _session_digest(request, settings)
+    if digest is None:
+        return None
+    async with await connect(settings.database_url) as connection:
+        return await session_email(connection, digest, clock())
+
+
+async def _has_session(request: Request, settings: AuthSettings, clock: Callable[[], datetime]) -> bool:
+    try:
+        return await _session_account_email(request, settings, clock) is not None
+    except DatabaseError:
+        logger.warning("The optional session check failed")
+        return False
+
+
+def _welcome_settings() -> AuthSettings | None:
+    try:
+        return get_settings()
+    except HTTPException:
+        return None
+
+
+@router.get("/", tags=["pages"])
+async def welcome_page(
+    request: Request, settings: Annotated[AuthSettings | None, Depends(_welcome_settings)], clock: Clock,
+) -> Response:
+    signed_in = settings is not None and await _has_session(request, settings, clock)
+    return render_ui(request, "welcome", {"signed_in": signed_in})
 
 
 @router.get("/sign-up")
 async def sign_up_page(request: Request, settings: Settings, clock: Clock) -> Response:
-    return render_form(request, settings, _SIGN_UP, clock())
+    signed_in = await _has_session(request, settings, clock)
+    return render_auth_form(request, settings, _SIGN_UP, clock(), signed_in=signed_in)
 
 
 @router.post("/sign-up")
@@ -172,9 +218,9 @@ async def sign_up(request: Request, settings: Settings, clock: Clock) -> Respons
     async with await connect(settings.database_url) as connection:
         created = await create_account(connection, result.email, encoded_hash)
     if not created:
-        return render_form(
+        return render_auth_form(
             request, settings, _SIGN_UP, clock(),
-            values={"email": result.submitted_email},
+            email=result.submitted_email,
             errors={"email": "An account already uses this email address. Sign in or enter a different address."},
             status_code=409,
         )
@@ -188,7 +234,8 @@ async def sign_in_page(request: Request, settings: Settings, clock: Clock) -> Re
         status = "Password updated. Sign in with your new password."
     elif request.query_params.get("registered") == "1":
         status = "Account created. You can now sign in."
-    return render_form(request, settings, _SIGN_IN, clock(), status=status)
+    signed_in = await _has_session(request, settings, clock)
+    return render_auth_form(request, settings, _SIGN_IN, clock(), status=status, signed_in=signed_in)
 
 
 @router.post("/sign-in")
@@ -202,9 +249,9 @@ async def sign_in(request: Request, settings: Settings, clock: Clock) -> Respons
         settings.sign_in_limit, clock(),
     )
     if not limit.allowed:
-        response = render_form(
+        response = render_auth_form(
             request, settings, _SIGN_IN, clock(),
-            values={"email": result.submitted_email},
+            email=result.submitted_email,
             error="Too many sign-in attempts. Wait a few minutes and try again.",
             status_code=429,
         )
@@ -228,31 +275,65 @@ async def sign_in(request: Request, settings: Settings, clock: Clock) -> Respons
             else:
                 token = None
         if token:
-            response = _redirect("/signed-in")
+            response = _redirect("/dashboard")
             set_browser_cookie(
                 request, settings, response, _SESSION_COOKIE, token,
                 max_age=settings.session_ttl_seconds,
             )
             return response
-    return render_form(
+    return render_auth_form(
         request, settings, _SIGN_IN, clock(),
-        values={"email": result.submitted_email}, error=_INVALID_CREDENTIALS, status_code=401,
+        email=result.submitted_email, error=_INVALID_CREDENTIALS, status_code=401,
     )
 
 
-@router.get("/signed-in")
-async def signed_in_page(request: Request, settings: Settings, clock: Clock) -> Response:
-    token = request.cookies.get(browser_cookie_name(request, settings, _SESSION_COOKIE), "")
-    if not is_random_token(token):
-        return _redirect("/sign-in")
+def _render_dashboard(
+    request: Request, settings: AuthSettings, now: datetime, *,
+    email: str | None = None, error: str | None = None, status_code: int = 200,
+) -> Response:
+    csrf_token, nonce = issue_csrf_token(request, settings, _SIGN_OUT_PURPOSE, now)
+    response = render_ui(request, "dashboard", {
+        "email": email, "csrf_token": csrf_token, "error": error,
+    }, status_code=status_code)
+    set_csrf_cookie(request, settings, response, nonce)
+    return response
 
-    async with await connect(settings.database_url) as connection:
-        email = await session_email(connection, sha256(token.encode("ascii")).digest(), clock())
+
+@router.get("/dashboard")
+@router.get("/signed-in")
+async def dashboard_page(request: Request, settings: Settings, clock: Clock) -> Response:
+    try:
+        email = await _session_account_email(request, settings, clock)
+    except DatabaseError:
+        logger.warning("The dashboard session check failed")
+        raise HTTPException(status_code=503, detail="Dashboard is unavailable", headers=NO_STORE) from None
     if email is None:
         return _redirect("/sign-in")
-    return templates.TemplateResponse(
-        request, "signed_in.html", {"title": "Signed in", "email": email}, headers=_NO_STORE,
-    )
+    return _render_dashboard(request, settings, clock(), email=email)
+
+
+@router.post("/sign-out")
+async def sign_out(request: Request, settings: Settings, clock: Clock) -> Response:
+    fields = await read_form_fields(request, "csrf_token")
+    now = clock()
+    if fields is None:
+        return _render_dashboard(request, settings, now, error=_UNREADABLE_FORM, status_code=400)
+    if not validate_csrf(request, settings, _SIGN_OUT_PURPOSE, fields["csrf_token"], now):
+        return _render_dashboard(request, settings, now, error=_INVALID_CSRF, status_code=403)
+
+    digest = _session_digest(request, settings)
+    if digest is not None:
+        try:
+            async with await connect(settings.database_url) as connection:
+                await revoke_session(connection, digest)
+        except DatabaseError:
+            logger.warning("The sign-out transaction failed")
+            return _render_dashboard(
+                request, settings, clock(), error="We couldn’t sign you out. Try again in a moment.", status_code=503,
+            )
+    response = _redirect("/")
+    expire_browser_cookie(request, settings, response, _SESSION_COOKIE)
+    return response
 
 
 @router.get("/forgot-password")

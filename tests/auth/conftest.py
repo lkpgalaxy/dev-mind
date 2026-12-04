@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from psycopg.conninfo import make_conninfo
 from auth.config import AuthSettings, get_clock, get_settings
 from auth.database import connect
 from auth.migrate import migrate
-from auth.routes import router
+from auth.routes import _welcome_settings, router
 from main import app
 
 
@@ -60,7 +61,11 @@ def clock():
 
 @pytest.fixture
 def client_for(settings, clock):
-    app.dependency_overrides.update({get_settings: lambda: settings, get_clock: lambda: clock})
+    app.dependency_overrides.update({
+        get_settings: lambda: settings,
+        _welcome_settings: lambda: settings,
+        get_clock: lambda: clock,
+    })
     try:
         def new_client(
             source="192.0.2.1", *, scheme="https", independent=False, auth_settings=settings
@@ -70,7 +75,11 @@ def client_for(settings, clock):
                 target = FastAPI()
                 target.include_router(router)
                 target.dependency_overrides.update(
-                    {get_settings: lambda: auth_settings, get_clock: lambda: clock}
+                    {
+                        get_settings: lambda: auth_settings,
+                        _welcome_settings: lambda: auth_settings,
+                        get_clock: lambda: clock,
+                    }
                 )
             return httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=target, client=(source, 40000)),
@@ -79,6 +88,7 @@ def client_for(settings, clock):
         yield new_client
     finally:
         app.dependency_overrides.pop(get_settings)
+        app.dependency_overrides.pop(_welcome_settings)
         app.dependency_overrides.pop(get_clock)
 
 
@@ -92,10 +102,23 @@ def query(database_url):
 
 
 @pytest.fixture
-def form_token():
+def bootstrap():
+    def read(response):
+        match = re.search(
+            r'<script id="dev-mind-bootstrap" type="application/json">(.*?)</script>', response.text, re.S,
+        )
+        assert match, f"Expected React bootstrap in HTTP {response.status_code} response"
+        return json.loads(match[1])
+    return read
+
+
+@pytest.fixture
+def form_token(bootstrap):
     async def fetch(client, path):
         response = await client.get(path)
         assert response.status_code == 200
+        if path in {"/sign-up", "/sign-in", "/dashboard", "/signed-in"}:
+            return bootstrap(response)["props"]["csrf_token"]
         token = re.search(r'name="csrf_token" value="([^"]+)"', response.text)
         assert token
         return token[1]
